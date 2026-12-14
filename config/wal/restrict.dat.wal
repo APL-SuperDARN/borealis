@@ -1,19 +1,32 @@
 # Restricted frequency table for Wallops.
-# Restricted HAM exclusive frequencies 14.000 MHz to 14.350 MHz with a 0.205 MHz buffer.
+#
+# Wallops operates under the APL/NASA Space Act Agreement that authorizes
+# transmissions in the 9-18 MHz window. Frequencies outside that window are
+# blocked first. Inside the window we avoid:
+#   - ITU primary amateur allocations (30 m and 20 m bands)
+#   - NIST WWV/WWVH time/frequency standard carriers
+#
+# The 20 m guard band (13.94-14.41 MHz) matches the convention used by other
+# U.S. SuperDARN radars and provides roughly a 60 kHz margin on each side of
+# the 14.000-14.350 MHz amateur band for the radar emission bandwidth.
 default=12000
 
-# --- Agreement with Wallops allows 9MHz - 18MHz ---
+# --- Agreement window: block everything outside 9-18 MHz ---
+# below authorized 9 MHz lower edge
 8000 9000
+# above authorized 18 MHz upper edge
 18000 20000
 
-# --- Amateur radio (exclusive; hard no-go) ---
-# 30m, 20m, 17m
+# --- Amateur radio exclusive bands ---
+# 30 m amateur: 10.100-10.150 MHz
 10100 10150
-13795 14555
-18068 18168
+# 20 m amateur: 14.000-14.350 MHz, with ~60 kHz guard band
+13940 14410
 
 # --- Time/frequency standards (protect carriers ±10 kHz) ---
-# WWV/WWVH
+# WWV/WWVH 10 MHz
 9990 10010
+# WWV/WWVH 15 MHz
 14990 15010
+# WWV 20 MHz (also inside 18-20 MHz agreement edge block)
 19990 20010
