@@ -545,10 +545,17 @@ void transmit(zmq::context_t &driver_c, USRP &usrp_d,
                     lp_status_bank_l | usrp_d.get_lp_status_bank_l();
                 usrp_d.clear_command_time();
 
+                size_t ack_vec_size = 0;
+                for (auto ch : tx_channels) {
+                  if (ch + 1 > ack_vec_size) {
+                    ack_vec_size = ch + 1;
+                  }
+                }
+
                 for (uint32_t i = 0; i < pulses.size(); i++) {
                   uhd::async_metadata_t async_md;
-                  std::vector<size_t> acks(tx_channels.size(), 0);
-                  std::vector<size_t> lates(tx_channels.size(), 0);
+                  std::vector<size_t> acks(ack_vec_size, 0);
+                  std::vector<size_t> lates(ack_vec_size, 0);
                   size_t channel_acks = 0;
                   size_t channel_lates = 0;
                   // loop through all messages for the ACK packets (may have
@@ -558,13 +565,17 @@ void transmit(zmq::context_t &driver_c, USRP &usrp_d,
                     if (async_md.event_code ==
                         uhd::async_metadata_t::EVENT_CODE_BURST_ACK) {
                       channel_acks++;
-                      acks[async_md.channel]++;
+                      if (async_md.channel < acks.size()) {
+                        acks[async_md.channel]++;
+                      }
                     }
 
                     if (async_md.event_code ==
                         uhd::async_metadata_t::EVENT_CODE_TIME_ERROR) {
                       channel_lates++;
-                      lates[async_md.channel]++;
+                      if (async_md.channel < lates.size()) {
+                        lates[async_md.channel]++;
+                      }
                     }
                   }
 
