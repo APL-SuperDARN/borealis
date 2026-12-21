@@ -339,6 +339,11 @@ def create_dsp_message(radctrl_params):
         rx_chan.range_sep = slice_dict[slice_id].range_sep
         rx_chan.rx_intf_antennas = slice_dict[slice_id].rx_intf_antennas
         rx_chan.pulses = slice_dict[slice_id].pulse_sequence
+        rx_chan.pulse_len = slice_dict[slice_id].pulse_len
+        rx_chan.pulse_waveform = slice_dict[slice_id].pulse_waveform
+        rx_chan.pulse_waveform_bandwidth = slice_dict[slice_id].pulse_waveform_bandwidth
+        rx_chan.pulse_waveform_sweep = slice_dict[slice_id].pulse_waveform_sweep
+        rx_chan.pulse_waveform_window = slice_dict[slice_id].pulse_waveform_window
         rx_chan.acf = slice_dict[slice_id].acf
         rx_chan.xcf = slice_dict[slice_id].xcf
         rx_chan.acfint = slice_dict[slice_id].acfint
@@ -490,6 +495,10 @@ def create_dw_message(radctrl_params):
             rxchannel.interfacing = "{}".format(sqn_slice.slice_interfacing)
             rxchannel.rx_only = sqn_slice.rxonly
             rxchannel.pulse_len = sqn_slice.pulse_len
+            rxchannel.tx_pulse_waveform = sqn_slice.pulse_waveform
+            rxchannel.tx_pulse_waveform_bandwidth = sqn_slice.pulse_waveform_bandwidth
+            rxchannel.tx_pulse_waveform_sweep = sqn_slice.pulse_waveform_sweep
+            rxchannel.tx_pulse_waveform_window = sqn_slice.pulse_waveform_window
             rxchannel.tau_spacing = sqn_slice.tau_spacing
             freq_khz = sqn_slice.freq
             if isinstance(freq_khz, list):

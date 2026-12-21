@@ -243,6 +243,79 @@ def create_default_scheme():
     return two_stage_filter()
 
 
+def create_lfm_scheme(
+    output_sample_rate: float = 10_000.0,
+    lfm_bandwidth_hz: float = 10_000.0,
+    rx_rate: float = 5.0e6,
+    if_rate_hz: float = 100_000.0,
+):
+    """
+    Create a two-stage decimation scheme tailored for real-time IF-stage LFM pulse compression.
+
+    Stage 0 decimates from ``rx_rate`` (default 5 MHz) to ``if_rate_hz`` (default 100 kHz) with a
+    passband wide enough to preserve the full LFM chirp bandwidth. ``DSP.apply_filters()`` runs the
+    per-slice LFM matched filter at ``if_rate_hz``, and Stage 1 then decimates the compressed pulses
+    to ``output_sample_rate`` (e.g. 10 kHz for 15 km range gates or 10e3/3 Hz for 45 km gates).
+
+    :param  output_sample_rate: Final baseband output sample rate [Hz] (1 / range-gate duration).
+    :type   output_sample_rate: float
+    :param  lfm_bandwidth_hz:   LFM chirp sweep bandwidth [Hz].
+    :type   lfm_bandwidth_hz:   float
+    :param  rx_rate:            USRP RX sampling rate [Hz]. Default 5 MHz.
+    :type   rx_rate:            float
+    :param  if_rate_hz:         Intermediate rate [Hz] where LFM matched filtering runs.
+    :type   if_rate_hz:         float
+
+    :returns:   Two-stage DecimationScheme for LFM operation.
+    :rtype:     DecimationScheme
+    """
+    if lfm_bandwidth_hz <= 0:
+        raise ValueError(f"lfm_bandwidth_hz must be positive, got {lfm_bandwidth_hz}")
+
+    dm0 = int(round(rx_rate / if_rate_hz))
+    if dm0 < 1 or not math.isclose(rx_rate / dm0, if_rate_hz, abs_tol=1.0):
+        raise ValueError(
+            f"if_rate_hz={if_rate_hz} is not an integer decimation of rx_rate={rx_rate}"
+        )
+    actual_if_rate = rx_rate / dm0
+
+    if actual_if_rate < 2.0 * lfm_bandwidth_hz:
+        raise ValueError(
+            f"if_rate_hz={actual_if_rate} must be at least 2 * lfm_bandwidth_hz "
+            f"({2.0 * lfm_bandwidth_hz})"
+        )
+
+    dm1 = int(round(actual_if_rate / output_sample_rate))
+    if dm1 < 1 or not math.isclose(actual_if_rate / dm1, output_sample_rate, abs_tol=1.0):
+        raise ValueError(
+            f"output_sample_rate={output_sample_rate} is not an integer decimation of "
+            f"if_rate_hz={actual_if_rate}"
+        )
+    actual_output_rate = actual_if_rate / dm1
+
+    # Stage 0: RF -> IF. Keep passband comfortably wider than the chirp half-bandwidth (B/2)
+    # while preventing aliasing into the IF band.
+    if_cutoff_hz = min(0.42 * actual_if_rate, max(1.5 * lfm_bandwidth_hz, 20.0e3))
+    if_transition_hz = max(0.5 * actual_if_rate, 50.0e3)
+    stage0_taps = 1000.0 * create_firwin_filter_by_attenuation(
+        rx_rate, if_transition_hz, if_cutoff_hz, 115.0
+    )
+
+    # Stage 1: IF (post-unchirp) -> BB. Pass the compressed pulse bandwidth while suppressing
+    # out-of-band noise prior to downsampling to the range-gate rate.
+    bb_cutoff_hz = 0.5 * actual_output_rate
+    bb_transition_hz = max(0.5 * actual_output_rate, min(15.0e3, 0.25 * actual_if_rate))
+    stage1_taps = 10000.0 * create_firwin_filter_by_attenuation(
+        actual_if_rate, bb_transition_hz, bb_cutoff_hz, 50.0
+    )
+
+    stages = [
+        DecimationStage(0, rx_rate, dm0, stage0_taps.tolist()),
+        DecimationStage(1, actual_if_rate, dm1, stage1_taps.tolist()),
+    ]
+    return DecimationScheme(rx_rate, actual_output_rate, stages=stages)
+
+
 def create_default_cfs_scheme():
     """
     Wide passband decimation scheme for listening only (high output sample rate, beware!)

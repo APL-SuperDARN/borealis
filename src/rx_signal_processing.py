@@ -368,6 +368,7 @@ def sequence_worker(options, ringbuffer):
         else:
             # Process main samples
             mark_timer = time.perf_counter()
+            lfm_configs = [sd.get("lfm_config") for sd in rx_params.slice_details]
             main_sequence_samples = sequence_samples[: len(options.rx_main_antennas), :]
             main_sequence_samples_shape = main_sequence_samples.shape
             main_processor = DSP(
@@ -375,6 +376,7 @@ def sequence_worker(options, ringbuffer):
                 rx_params.filter_taps,
                 rx_params.mixing_freqs,
                 rx_params.downsample_rates,
+                lfm_configs=lfm_configs,
             )
             main_processor.apply_filters(main_sequence_samples)
             main_processor.move_filter_results()
@@ -404,6 +406,7 @@ def sequence_worker(options, ringbuffer):
                     rx_params.filter_taps,
                     rx_params.mixing_freqs,
                     rx_params.downsample_rates,
+                    lfm_configs=lfm_configs,
                 )
                 intf_processor.apply_filters(intf_sequence_samples)
                 intf_processor.move_filter_results()
@@ -804,6 +807,15 @@ def main():
             detail["num_beams"] = main_beams.shape[0]
             detail["rx_freq_khz"] = np.float32(chan.rx_freq)
             detail["pulses"] = chan.pulses
+            if chan.pulse_waveform == "lfm":
+                detail["lfm_config"] = {
+                    "pulse_len_s": float(chan.pulse_len) * 1.0e-6,
+                    "bandwidth_hz": float(chan.pulse_waveform_bandwidth),
+                    "sweep": chan.pulse_waveform_sweep,
+                    "window": chan.pulse_waveform_window,
+                }
+            else:
+                detail["lfm_config"] = None
 
             slice_details.append(detail)
             main_beam_angles.append(main_beams)

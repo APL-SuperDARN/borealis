@@ -100,6 +100,11 @@ class RxChannel:
     beam_phases: np.ndarray = None
     lags: list[Lag] = field(default_factory=list)
     pulses: list = field(default_factory=list)
+    pulse_len: int = None
+    pulse_waveform: str = "cw"
+    pulse_waveform_bandwidth: float = 0.0
+    pulse_waveform_sweep: str = "up"
+    pulse_waveform_window: str = "rect"
     acf: bool = False
     xcf: bool = False
     acfint: bool = False
@@ -153,6 +158,10 @@ class RxChannelMetadata:
     interfacing: str = None
     rx_only: bool = None
     pulse_len: int = None
+    tx_pulse_waveform: str = None
+    tx_pulse_waveform_bandwidth: float = None
+    tx_pulse_waveform_sweep: str = None
+    tx_pulse_waveform_window: str = None
     tau_spacing: int = None
     rx_freq: float = None
     ptab: list[int] = field(default_factory=list)

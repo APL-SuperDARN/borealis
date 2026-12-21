@@ -75,6 +75,10 @@ slice_key_set = frozenset(
         "num_ranges",
         "pulse_len",
         "pulse_phase_offset",
+        "pulse_waveform",
+        "pulse_waveform_bandwidth",
+        "pulse_waveform_sweep",
+        "pulse_waveform_window",
         "pulse_sequence",
         "range_sep",
         "rx_beam_order",
@@ -428,6 +432,10 @@ class ExperimentSlice:
         Annotated[List[non_neg_float], AfterValidator(check_list_increasing)]
     ] = None
     pulse_phase_offset: Optional[Callable] = None
+    pulse_waveform: Literal["cw", "lfm"] = "cw"
+    pulse_waveform_bandwidth: NonNegativeFloat = 0.0
+    pulse_waveform_sweep: Literal["up", "down"] = "up"
+    pulse_waveform_window: Literal["rect", "hamming"] = "rect"
     decimation_scheme: DecimationScheme = Field(default_factory=create_default_scheme)
 
     cfs_range: Optional[
@@ -531,13 +539,52 @@ class ExperimentSlice:
         # check intn and intt make sense given tau_spacing, and pulse_sequence.
         # Sequence length is length of pulse sequence plus the scope sync delay time.
         # TODO: this is an old check and seqtime now set in sequences class, update.
+        gate_time_us = (
+            1.0e6 / self.decimation_scheme.output_sample_rate
+            if self.pulse_waveform == "lfm"
+            else self.pulse_len
+        )
         seq_len = (self.tau_spacing * self.pulse_sequence[-1]) + (
             self.num_ranges + 19 + 10
-        ) * self.pulse_len  # us
+        ) * gate_time_us  # us
         if seq_len > (self.intt * 1000):  # seq_len in us, intt in ms
             raise ValueError(
                 f"Slice {self.slice_id}: pulse sequence is too long for integration time given"
             )
+        return self
+
+    @model_validator(mode="after")
+    def check_pulse_waveform(self):
+        if self.pulse_waveform == "cw":
+            if self.pulse_waveform_bandwidth != 0.0:
+                raise ValueError(
+                    f"Slice {self.slice_id} pulse_waveform_bandwidth must be 0 for cw pulses"
+                )
+            return self
+
+        if self.pulse_waveform_bandwidth <= 0.0:
+            raise ValueError(
+                f"Slice {self.slice_id} pulse_waveform_bandwidth must be > 0 for lfm pulses"
+            )
+
+        if self.pulse_waveform_bandwidth > self.tx_bandwidth:
+            raise ValueError(
+                f"Slice {self.slice_id} pulse_waveform_bandwidth {self.pulse_waveform_bandwidth} "
+                f"exceeds tx_bandwidth {self.tx_bandwidth}"
+            )
+
+        # Ensure at least one decimation stage output rate is comfortably above the chirp
+        # bandwidth so IF-stage matched filtering can run without aliasing chirp edges.
+        min_if_rate = 2.0 * self.pulse_waveform_bandwidth
+        if not any(
+            stage.output_rate >= min_if_rate
+            for stage in self.decimation_scheme.stages
+        ):
+            raise ValueError(
+                f"Slice {self.slice_id} decimation_scheme has no stage output rate >= "
+                f"2 * pulse_waveform_bandwidth ({min_if_rate:.1f} Hz) for LFM matched filtering"
+            )
+
         return self
 
     @model_validator(mode="after")
@@ -1112,10 +1159,32 @@ class ExperimentSlice:
     @field_validator("range_sep", mode="after")
     @classmethod
     def check_range_sep(cls, range_sep, info):
-        # This is the distance travelled by the wave in the length of the pulse, divided by
-        # two because it's an echo (travels there and back). In km.
+        # This is the distance travelled by the wave in the length of the pulse (or compressed
+        # sample period for LFM), divided by two because it's an echo (travels there and back). In km.
         if info.data.get("pulse_len", None) is None:
             return range_sep
+
+        if info.data.get("pulse_waveform", "cw") == "lfm":
+            scheme = info.data.get("decimation_scheme", None)
+            if scheme is not None and scheme.output_sample_rate > 0:
+                correct_range_sep = (
+                    (1.0 / scheme.output_sample_rate) * speed_of_light / 2.0 / 1.0e3
+                )
+            elif range_sep is not None:
+                return range_sep
+            else:
+                correct_range_sep = (
+                    info.data["pulse_len"] * 1.0e-9 * speed_of_light / 2.0
+                )
+            if info.data.get("acf", False) and range_sep is not None:
+                if not math.isclose(range_sep, correct_range_sep, abs_tol=0.01):
+                    errmsg = (
+                        f"range_sep = {range_sep} was set incorrectly for LFM output rate. "
+                        f"range_sep will be overwritten based on 1/output_rx_rate. "
+                        f"The new range_sep = {correct_range_sep}"
+                    )
+                    log.warning(errmsg)
+            return correct_range_sep
 
         correct_range_sep = info.data["pulse_len"] * 1.0e-9 * speed_of_light / 2.0  # km
         if info.data.get("acf", False) and range_sep is not None:
@@ -1191,17 +1260,29 @@ class ExperimentSlice:
             for stage in self.decimation_scheme.stages:
                 dm_rate *= stage.dm_rate
             output_rx_rate = self.rx_bandwidth / dm_rate
-            # The below check is an assumption that is made during acf calculation
-            # (1 output received sample = 1 range separation)
-            if not math.isclose(
-                self.pulse_len,
-                (1 / output_rx_rate * 1e6),
-                abs_tol=0.0000001,
-            ):
-                raise ValueError(
-                    f"For an experiment slice with real-time acfs, pulse length must be equal (within 1 "
-                    f"us) to 1/output_rx_rate to make acfs valid. Current pulse length is "
-                    f"{self.pulse_len} us, output rate is {output_rx_rate:.3f} Hz. "
-                    f"Slice: {self.slice_id}"
-                )
+            sample_period_us = 1.0 / output_rx_rate * 1e6
+            if self.pulse_waveform == "lfm":
+                # For LFM pulse compression, pulse_len is intentionally decoupled from the
+                # compressed output sample period (1/output_rx_rate), which sets range_sep.
+                # Require pulse_len >= sample_period_us so the pulse spans at least one gate.
+                if self.pulse_len + 1e-6 < sample_period_us:
+                    raise ValueError(
+                        f"For an LFM experiment slice with real-time acfs, pulse length "
+                        f"({self.pulse_len} us) must be >= 1/output_rx_rate ({sample_period_us:.3f} us). "
+                        f"Slice: {self.slice_id}"
+                    )
+            else:
+                # The below check is an assumption that is made during acf calculation
+                # (1 output received sample = 1 range separation)
+                if not math.isclose(
+                    self.pulse_len,
+                    sample_period_us,
+                    abs_tol=0.0000001,
+                ):
+                    raise ValueError(
+                        f"For an experiment slice with real-time acfs, pulse length must be equal (within 1 "
+                        f"us) to 1/output_rx_rate to make acfs valid. Current pulse length is "
+                        f"{self.pulse_len} us, output rate is {output_rx_rate:.3f} Hz. "
+                        f"Slice: {self.slice_id}"
+                    )
         return self

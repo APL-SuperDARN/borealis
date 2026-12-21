@@ -12,7 +12,7 @@ samples.
 from functools import reduce
 import math
 from multiprocessing import shared_memory
-from typing import Optional, Union
+from typing import Literal, Optional, Union
 
 from scipy.constants import speed_of_light
 import numpy as np
@@ -41,6 +41,7 @@ class DSP:
         mixing_freqs: list[float],
         dm_rates: list[int],
         use_shared_mem: bool = True,
+        lfm_configs: Optional[list[Optional[dict]]] = None,
     ):
         """
         Create the filters and initialize parameters for signal processing operations.
@@ -55,6 +56,10 @@ class DSP:
         :type       dm_rates:       list[int]
         :param      use_shared_mem: Flag to use shared memory for CPU arrays
         :type       use_shared_mem: bool
+        :param      lfm_configs:    Optional per-slice LFM matched-filter configs (None for CW slices).
+                                    Each dict has keys ``pulse_len_s``, ``bandwidth_hz``, ``sweep``,
+                                    and ``window``.
+        :type       lfm_configs:    Optional[list[Optional[dict]]]
         """
         self.filter_outputs: list[xp.ndarray] = []
         """
@@ -80,6 +85,132 @@ class DSP:
         self.mixing_freqs = mixing_freqs
         self.dm_rates = dm_rates
         self.filters = self.create_filters(filter_taps, mixing_freqs, rx_rate)
+        self.lfm_configs = lfm_configs
+        self.lfm_stage_templates: dict[int, list[Optional[xp.ndarray]]] = {}
+        if lfm_configs is not None and any(cfg is not None for cfg in lfm_configs):
+            self._init_lfm_matched_filters(lfm_configs)
+
+    def _init_lfm_matched_filters(self, lfm_configs: list[Optional[dict]]):
+        """
+        Precompute complex64 IF-stage matched-filter templates for any LFM slices.
+
+        Each LFM slice is assigned to the lowest decimation stage whose output sample rate is
+        strictly greater than ``max(2 * bandwidth_hz, final_output_rate)`` (falling back to the
+        lowest stage >= ``2 * bandwidth_hz`` for single-stage schemes).
+        """
+        stage_rates = []
+        rate = float(self.rx_rate)
+        for dm in self.dm_rates:
+            rate /= dm
+            stage_rates.append(rate)
+        final_rate = stage_rates[-1]
+
+        num_slices = len(lfm_configs)
+        for slc_idx, cfg in enumerate(lfm_configs):
+            if cfg is None:
+                continue
+            bw_hz = float(cfg["bandwidth_hz"])
+            pulse_len_s = float(cfg["pulse_len_s"])
+            sweep = cfg.get("sweep", "up")
+            window = cfg.get("window", "rect")
+
+            # Prefer an intermediate stage above the final output rate and >= 2 * bw_hz.
+            eligible = [
+                idx
+                for idx, r in enumerate(stage_rates)
+                if r >= 2.0 * bw_hz and r > final_rate * (1.0 + 1e-6)
+            ]
+            if not eligible:
+                eligible = [idx for idx, r in enumerate(stage_rates) if r >= 2.0 * bw_hz]
+            if not eligible:
+                raise ValueError(
+                    f"No decimation stage has output rate >= 2 * LFM bandwidth ({2.0 * bw_hz} Hz); "
+                    f"stage rates are {stage_rates}"
+                )
+            stage_idx = eligible[-1]
+            fs_if = stage_rates[stage_idx]
+
+            template = self.build_lfm_matched_filter(
+                fs_if, pulse_len_s, bw_hz, sweep=sweep, window=window
+            )
+            if stage_idx not in self.lfm_stage_templates:
+                self.lfm_stage_templates[stage_idx] = [None] * num_slices
+            self.lfm_stage_templates[stage_idx][slc_idx] = xp.asarray(
+                template, dtype=xp.complex64
+            )
+
+    @staticmethod
+    def build_lfm_matched_filter(
+        sample_rate_hz: float,
+        pulse_len_s: float,
+        bandwidth_hz: float,
+        sweep: Literal["up", "down"] = "up",
+        window: Literal["rect", "hamming"] = "rect",
+    ) -> np.ndarray:
+        """
+        Build a unit-energy complex64 correlation kernel for LFM pulse compression.
+
+        Because ``DSP.apply_lfm_matched_filter`` computes a correlation (no kernel reversal), the
+        kernel is the conjugated baseband LFM pulse ``conj(s(t))`` centered on ``t = 0`` with
+        optional sidelobe-suppression windowing.
+
+        :param  sample_rate_hz: Sample rate at which matched filtering runs [Hz].
+        :param  pulse_len_s:    Transmit pulse duration [s].
+        :param  bandwidth_hz:   LFM sweep bandwidth [Hz].
+        :param  sweep:          Sweep direction, ``"up"`` or ``"down"``.
+        :param  window:         Sidelobe window, ``"rect"`` or ``"hamming"``.
+        :returns:               1D complex64 correlation kernel of length ``round(pulse_len_s * sample_rate_hz)``.
+        """
+        n_samps = max(1, int(round(float(pulse_len_s) * float(sample_rate_hz))))
+        t = (np.arange(n_samps, dtype=np.float64) - (n_samps - 1) / 2.0) / float(
+            sample_rate_hz
+        )
+        sweep_sign = 1.0 if sweep == "up" else -1.0
+        chirp_rate = sweep_sign * float(bandwidth_hz) / float(pulse_len_s)
+        # Conjugate of baseband TX chirp exp(+j * pi * chirp_rate * t^2)
+        kernel = np.exp(-1j * math.pi * chirp_rate * (t**2))
+
+        if window == "hamming":
+            kernel = kernel * np.hamming(n_samps)
+        elif window != "rect":
+            raise ValueError(f"Unsupported pulse_waveform_window {window!r}")
+
+        norm = np.linalg.norm(kernel)
+        if norm > 0:
+            kernel = kernel / norm
+        return kernel.astype(np.complex64)
+
+    @staticmethod
+    def apply_lfm_matched_filter(
+        samples, templates: list[Optional[xp.ndarray]]
+    ):
+        """
+        Apply per-slice centered LFM matched filtering (correlation) at an intermediate stage.
+
+        Slices with ``templates[slc] is None`` (CW slices) are left unchanged. Zero-padding by
+        ``(N // 2, N - 1 - N // 2)`` preserves array length and aligns the compressed peak to the
+        exact pulse center (zero net group delay).
+
+        :param  samples:    Stage samples of shape ``[num_slices, num_channels, num_samples]``.
+        :param  templates:  List of length ``num_slices`` with 1D complex64 correlation kernels or None.
+        :returns:           Filtered samples with the same shape and dtype as ``samples``.
+        """
+        output = samples.copy()
+        for slc_idx, kernel in enumerate(templates):
+            if kernel is None:
+                continue
+            n_taps = int(kernel.shape[0])
+            pad_left = n_taps // 2
+            pad_right = n_taps - 1 - pad_left
+            padded = xp.pad(
+                samples[slc_idx], ((0, 0), (pad_left, pad_right)), mode="constant"
+            )
+            windowed = DSP._windowed_view(padded, n_taps, 1)
+            # kernel: [n_taps], windowed: [num_channels, num_samples, n_taps]
+            output[slc_idx] = xp.einsum(
+                "j,kmj->km", kernel, windowed, optimize="greedy"
+            )
+        return output
 
     def apply_filters(self, input_samples):
         """
@@ -90,21 +221,28 @@ class DSP:
         :param  input_samples:  The samples to operate on, shape [num_channels, num_samples]
         :type   input_samples:  ndarray
         """
-        self.filter_outputs.append(
-            self.apply_bandpass_decimate(
-                input_samples,
-                self.filters[0],
-                self.mixing_freqs,
-                self.dm_rates[0],
-                self.rx_rate,
-            )
+        stage_out = self.apply_bandpass_decimate(
+            input_samples,
+            self.filters[0],
+            self.mixing_freqs,
+            self.dm_rates[0],
+            self.rx_rate,
         )
-        for i in range(1, len(self.filters)):
-            self.filter_outputs.append(
-                self.apply_lowpass_decimate(
-                    self.filter_outputs[i - 1], self.filters[i], self.dm_rates[i]
-                )
+        if 0 in self.lfm_stage_templates:
+            stage_out = self.apply_lfm_matched_filter(
+                stage_out, self.lfm_stage_templates[0]
             )
+        self.filter_outputs.append(stage_out)
+
+        for i in range(1, len(self.filters)):
+            stage_out = self.apply_lowpass_decimate(
+                self.filter_outputs[i - 1], self.filters[i], self.dm_rates[i]
+            )
+            if i in self.lfm_stage_templates:
+                stage_out = self.apply_lfm_matched_filter(
+                    stage_out, self.lfm_stage_templates[i]
+                )
+            self.filter_outputs.append(stage_out)
 
     def move_filter_results(self):
         """
@@ -495,6 +633,9 @@ def get_samples(
     pulse_len: float,
     ramp_time: float,
     max_amplitude: float,
+    pulse_waveform: Literal["cw", "lfm"] = "cw",
+    pulse_waveform_bandwidth: float = 0.0,
+    pulse_waveform_sweep: Literal["up", "down"] = "up",
 ) -> np.ndarray:
     """
     Get basic (not phase-shifted) samples for a given pulse.
@@ -512,6 +653,13 @@ def get_samples(
     :type   ramp_time:      float
     :param  max_amplitude:  USRP's max DAC amplitude. N200 = 0.707 max
     :type   max_amplitude:  float
+    :param  pulse_waveform: Pulse waveform family. ``"cw"`` keeps the existing constant-frequency
+                            pulse and ``"lfm"`` creates a linear FM sweep centered on ``mixing_freq``.
+    :type   pulse_waveform: Literal["cw", "lfm"]
+    :param  pulse_waveform_bandwidth: Sweep bandwidth [Hz] for an LFM pulse.
+    :type   pulse_waveform_bandwidth: float
+    :param  pulse_waveform_sweep: Sweep direction for an LFM pulse, either ``"up"`` or ``"down"``.
+    :type   pulse_waveform_sweep: Literal["up", "down"]
 
     :returns samples:       a numpy array of complex samples, representing all samples needed for a pulse of length
                             ``pulse_len`` sampled at ``sampling_rate``.
@@ -521,15 +669,27 @@ def get_samples(
     mixing_freq = float(mixing_freq)
     sampling_rate = float(sampling_rate)
 
-    wave_freq = 2 * math.pi * mixing_freq / sampling_rate
-
     # for linear we used the below:
     ramp_samps = round(
         sampling_rate * ramp_time
     )  # number of samples for ramp-up and ramp-down of pulse.
     pulse_len_samps = round(sampling_rate * pulse_len)
 
-    wave_form = np.exp(1j * wave_freq * np.arange(pulse_len_samps))
+    sample_times = np.arange(pulse_len_samps, dtype=np.float64) / sampling_rate
+    if pulse_waveform == "cw":
+        wave_form = np.exp(1j * 2.0 * math.pi * mixing_freq * sample_times)
+    elif pulse_waveform == "lfm":
+        sweep_sign = 1.0 if pulse_waveform_sweep == "up" else -1.0
+        chirp_rate = sweep_sign * float(pulse_waveform_bandwidth) / float(pulse_len)
+        centered_times = (
+            np.arange(pulse_len_samps, dtype=np.float64) - (pulse_len_samps - 1) / 2.0
+        ) / sampling_rate
+        phase = 2.0 * math.pi * mixing_freq * sample_times + math.pi * chirp_rate * (
+            centered_times**2
+        )
+        wave_form = np.exp(1j * phase)
+    else:
+        raise ValueError(f"Unsupported pulse_waveform {pulse_waveform!r}")
 
     amplitude_ramp_up = np.arange(ramp_samps) / ramp_samps
     amplitude_ramp_down = np.flipud(amplitude_ramp_up)

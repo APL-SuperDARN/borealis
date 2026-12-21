@@ -334,6 +334,8 @@ class CFSAveragingPeriod(AveragingPeriod):
                 slice_obj = sequence.slice_dict[slice_id]
                 if not slice_obj.rxonly:
                     df = int(round(1e3 / (2 * slice_obj.pulse_len)))
+                    if slice_obj.pulse_waveform == "lfm":
+                        df = max(df, int(np.ceil(slice_obj.pulse_waveform_bandwidth / 2e3)))
                     # bandwidth of tx pulse / 2 in kHz
                     used_range.append([slice_obj.freq - df, slice_obj.freq + df])
                     # record pulse widths of all non-cfs slices in use
@@ -343,6 +345,8 @@ class CFSAveragingPeriod(AveragingPeriod):
             slice_obj = self.slice_dict[slice_id]
 
             df = int(round(1e3 / (2 * slice_obj.pulse_len)))
+            if slice_obj.pulse_waveform == "lfm":
+                df = max(df, int(np.ceil(slice_obj.pulse_waveform_bandwidth / 2e3)))
             slice_range = slice_obj.cfs_range
             center_freq_khz = int((slice_range[0] + slice_range[1]) / 2)
             shifted_cfs_khz = cfs_freq_hz / 1000 + center_freq_khz

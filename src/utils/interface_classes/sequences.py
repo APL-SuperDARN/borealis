@@ -393,14 +393,25 @@ class Sequence(InterfaceClassBase):
         }
 
         # time for number of ranges given, in us, taking into account first_range and num_ranges.
-        # pulse_len is the amount of time for any range.
+        # For CW, each gate duration equals pulse_len; for LFM, gate duration is 1/output_rx_rate
+        # (compressed range_sep) plus a pulse_len tail margin so the matched filter has full support
+        # at the farthest range gate.
         self.ssdelay = max(
             [
                 (
                     self.slice_dict[slice_id].num_ranges
                     + num_ranges_to_first_range[slice_id]
                 )
-                * self.slice_dict[slice_id].pulse_len
+                * (
+                    1.0e6 / self.output_rx_rate
+                    if self.slice_dict[slice_id].pulse_waveform == "lfm"
+                    else self.slice_dict[slice_id].pulse_len
+                )
+                + (
+                    self.slice_dict[slice_id].pulse_len
+                    if self.slice_dict[slice_id].pulse_waveform == "lfm"
+                    else 0.0
+                )
                 for slice_id in self.slice_ids
             ]
         )
@@ -602,6 +613,9 @@ class Sequence(InterfaceClassBase):
                 float(exp_slice.pulse_len) / 1e6,
                 pulse_ramp_time,
                 1.0,
+                pulse_waveform=exp_slice.pulse_waveform,
+                pulse_waveform_bandwidth=exp_slice.pulse_waveform_bandwidth,
+                pulse_waveform_sweep=exp_slice.pulse_waveform_sweep,
             )
             pulse_samples.append(basic_samples)
         pulse_samples = np.array(pulse_samples)
