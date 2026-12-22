@@ -780,18 +780,35 @@ class Sequence(InterfaceClassBase):
     def find_blanks(self):
         """
         Finds the blanked samples after all pulse positions are calculated.
+
+        For LFM slices, the RX matched filter spreads TX feedthrough across +/- pulse_len/2
+        around the pulse center (which sits at ``pulse_start / dm_rate`` after subtracting
+        ``first_rx_sample_start``). For CW slices, preserve the existing Borealis convention.
         """
         blanks = []
         dm_rate = self.dm_rate
+        has_lfm = any(
+            self.slice_dict[sid].pulse_waveform == "lfm" for sid in self.slice_ids
+        )
         for pulse in self.combined_pulses_metadata:
             pulse_start = pulse["pulse_sample_start"]
             num_samples = pulse["total_num_samps"] + 2 * pulse["tr_window_num_samps"]
 
-            rx_sample_start = int(pulse_start / dm_rate)
-            rx_num_samps = math.ceil(num_samples / dm_rate)
+            if has_lfm:
+                # Pulse center in output RX samples is ``pulse_start / dm_rate`` because
+                # ``first_rx_sample_start`` aligns sample 0 to the center of pulse 0.
+                # Span +/- half the full TX+TR window plus 1 sample margin for matched-filter edges.
+                center = int(round(pulse_start / dm_rate))
+                half_span = math.ceil(num_samples / (2.0 * dm_rate)) + 1
+                lo = max(0, center - half_span)
+                hi = center + half_span + 1
+                pulse_blanks = np.arange(lo, hi)
+            else:
+                rx_sample_start = int(pulse_start / dm_rate)
+                rx_num_samps = math.ceil(num_samples / dm_rate)
 
-            pulse_blanks = np.arange(rx_sample_start, rx_sample_start + rx_num_samps)
-            pulse_blanks += int(self.first_rx_sample_start / dm_rate)
+                pulse_blanks = np.arange(rx_sample_start, rx_sample_start + rx_num_samps)
+                pulse_blanks += int(self.first_rx_sample_start / dm_rate)
             blanks.extend(pulse_blanks)
 
         return blanks
