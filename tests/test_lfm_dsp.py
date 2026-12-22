@@ -36,7 +36,7 @@ if "utils.experiment_slice" not in sys.modules:
         sys.modules["utils.experiment_slice"] = stub
 
 from utils.decimation_scheme import create_lfm_scheme
-from utils.signals import DSP, get_samples
+from utils.signals import DSP, cupy_available, get_samples, xp
 
 
 def _synthesize_rf_sequence(
@@ -99,7 +99,7 @@ def _synthesize_rf_sequence(
         doppler_phasor = np.exp(1j * 2.0 * math.pi * doppler_hz * t_echo)
         rf[echo_start:echo_end] += (tx_pulse * doppler_phasor).astype(np.complex64)
 
-    return rf[np.newaxis, :], first_rx_sample_start
+    return xp.asarray(rf[np.newaxis, :]), first_rx_sample_start
 
 
 def _compute_extra_samples(filter_taps: list[np.ndarray], dm_rates: list[int]) -> int:
@@ -285,7 +285,8 @@ class TestLFMDSP(unittest.TestCase):
             )
             dsp.apply_filters(rf)
             # Inspect the 100 kHz IF compressed output directly for clean PSLR measurement
-            if_mag = np.abs(dsp.filter_outputs[0][0, 0])
+            if_stage = dsp.filter_outputs[0][0, 0]
+            if_mag = np.abs(xp.asnumpy(if_stage) if cupy_available else if_stage)
             peak_idx = int(np.argmax(if_mag))
             # Exclude mainlobe (+/- 8 IF samples = +/- 80 us around peak, so the first
             # rect sidelobe at ~75 us is included while Hamming's wider mainlobe stays excluded)
